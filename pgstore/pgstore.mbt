@@ -462,6 +462,7 @@ fn PgStore::query_internal(
   self : PgStore,
   f : @filter.Filter,
   apply_limit : Bool,
+  viewers : Array[String],
 ) -> Array[@event.Event] {
   if f.match_nothing {
     return []
@@ -505,6 +506,16 @@ fn PgStore::query_internal(
   for word in f.search_words() {
     conds.push("content ILIKE " + quote_str("%" + escape_like(word) + "%"))
   }
+  // NIP-59: gift wraps are only visible to the pubkeys they are p-tagged
+  // for. Filtering here rather than after the query keeps hidden gift wraps
+  // from consuming LIMIT slots and from being counted.
+  if f.kinds.length() == 0 || f.kinds.contains(1059) {
+    if viewers.length() == 0 {
+      conds.push("kind <> 1059")
+    } else {
+      conds.push("(kind <> 1059 OR " + tag_condition("p", viewers) + ")")
+    }
+  }
   if conds.length() == 0 {
     conds.push("true")
   }
@@ -544,15 +555,20 @@ fn PgStore::query_internal(
 }
 
 ///|
-pub impl @storage.Storage for PgStore with fn query(self, f) {
-  self.query_internal(f, true)
+pub impl @storage.Storage for PgStore with fn query(self, f, viewers) {
+  self.query_internal(f, true, viewers)
 }
 
 ///|
-pub impl @storage.Storage for PgStore with fn count_filtered(self, filters, now) {
+pub impl @storage.Storage for PgStore with fn count_filtered(
+  self,
+  filters,
+  now,
+  viewers,
+) {
   let seen : Map[String, Bool] = {}
   for f in filters {
-    for ev in self.query_internal(f, false) {
+    for ev in self.query_internal(f, false, viewers) {
       if !ev.is_expired(now) {
         seen.set(ev.id, true)
       }
@@ -619,7 +635,12 @@ pub impl @storage.Storage for PgStore with fn delete_gift_wrap(
     }
     Err(e) => return DeleteFailed(e)
   }
-  match self.run("SELECT 1 FROM event WHERE id = " + quote_str(id)) {
+  // A gift wrap addressed to somebody else reports NotFound, so a deletion
+  // request cannot be used to probe for hidden gift wraps.
+  match
+    self.run(
+      "SELECT 1 FROM event WHERE id = " + quote_str(id) + " AND kind <> 1059",
+    ) {
     Ok(r) => {
       let exists = r.rows().length() > 0
       r.free()

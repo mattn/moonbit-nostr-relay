@@ -71,15 +71,29 @@ pub fn EventStore::add(self : EventStore, ev : @event.Event) -> AddOutcome {
 }
 
 ///|
+/// NIP-59: a kind-1059 gift wrap is only visible to the pubkeys it is
+/// p-tagged for; `viewers` are the pubkeys the client authenticated as.
+pub fn gift_wrap_visible(ev : @event.Event, viewers : Array[String]) -> Bool {
+  if ev.kind != 1059 && ev.kind != 21059 {
+    return true
+  }
+  ev.tags.any(fn(tag) {
+    tag.length() >= 2 && tag[0] == "p" && viewers.contains(tag[1])
+  })
+}
+
+///|
 /// Return events matching the filter, newest first, honouring the
-/// filter's limit when present.
+/// filter's limit when present. Gift wraps not addressed to one of
+/// `viewers` are skipped before the limit is applied.
 pub fn EventStore::query(
   self : EventStore,
   f : @filter.Filter,
+  viewers? : Array[String] = [],
 ) -> Array[@event.Event] {
   let result : Array[@event.Event] = []
   for ev in self.events {
-    if f.matches(ev) {
+    if f.matches(ev) && gift_wrap_visible(ev, viewers) {
       result.push(ev)
     }
   }
@@ -114,10 +128,11 @@ pub fn EventStore::count_filtered(
   self : EventStore,
   filters : Array[@filter.Filter],
   now : UInt64,
+  viewers? : Array[String] = [],
 ) -> Int {
   let seen : Map[String, Bool] = {}
   for ev in self.events {
-    if ev.is_expired(now) {
+    if ev.is_expired(now) || !gift_wrap_visible(ev, viewers) {
       continue
     }
     for f in filters {
@@ -151,6 +166,8 @@ pub fn EventStore::delete(
 
 ///|
 /// NIP-59 permits a gift-wrap recipient to delete a referenced kind-1059 event.
+/// A gift wrap addressed to somebody else reports NotFound, so a deletion
+/// request cannot be used to probe for hidden gift wraps.
 pub fn EventStore::delete_gift_wrap(
   self : EventStore,
   id : String,
@@ -161,11 +178,13 @@ pub fn EventStore::delete_gift_wrap(
     return NotFound
   }
   let ev = self.events[idx]
-  if ev.kind != 1059 ||
-    !ev.tags.any(fn(tag) {
+  if ev.kind != 1059 {
+    return NotAuthor
+  }
+  if !ev.tags.any(fn(tag) {
       tag.length() >= 2 && tag[0] == "p" && tag[1] == recipient
     }) {
-    return NotAuthor
+    return NotFound
   }
   let _ = self.events.remove(idx)
   Deleted

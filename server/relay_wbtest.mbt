@@ -446,6 +446,153 @@ test "NIP-42 authentication gates NIP-17 gift wraps" {
 }
 
 ///|
+test "NIP-59 gift wraps never take limit slots or leak through deletion" {
+  let relay = Relay::new(test_config(), @storage.new_store(100))
+  let stranger = "9999999999999999999999999999999999999999999999999999999999999999"
+  relay.client_connected("anon", "challenge-1", "wss://relay.example")
+  relay.client_connected("rcpt", "challenge-2", "wss://relay.example")
+  let auth_event = "[\"AUTH\",{\"id\":\"" +
+    fake_id1 +
+    "\",\"pubkey\":\"" +
+    fake_pk +
+    "\",\"created_at\":100000,\"kind\":22242,\"tags\":[[\"relay\",\"wss://relay.example\"],[\"challenge\",\"challenge-2\"]],\"content\":\"\",\"sig\":\"" +
+    fake_sig +
+    "\"}]"
+  let _ = relay.handle_message("rcpt", auth_event)
+  // An older public note and a newer gift wrap, both tagged p:fake_pk
+  let note_id = "1111111111111111111111111111111111111111111111111111111111111111"
+  let _ = relay.handle_message(
+    "x",
+    fake_event_json(
+      note_id,
+      stranger,
+      1000,
+      1,
+      "[[\"p\",\"" + fake_pk + "\"]]",
+      "note",
+    ),
+  )
+  let _ = relay.handle_message(
+    "x",
+    fake_event_json(
+      fake_id2,
+      "7777777777777777777777777777777777777777777777777777777777777777",
+      2000,
+      1059,
+      "[[\"p\",\"" + fake_pk + "\"]]",
+      "gift",
+    ),
+  )
+  // Unauthenticated: the hidden gift wrap does not use up the limit
+  inspect(
+    dump(
+      relay.handle_message(
+        "anon",
+        "[\"REQ\",\"s\",{\"#p\":[\"\{fake_pk}\"],\"limit\":1}]",
+      ),
+    ).map(fn(s) { head(s, 31) }),
+    content=(
+      #|[anon <- ["EVENT","s",{"id":"111, anon <- ["EOSE","s"]]
+    ),
+  )
+  inspect(
+    dump(
+      relay.handle_message(
+        "anon",
+        "[\"COUNT\",\"c\",{\"#p\":[\"\{fake_pk}\"]}]",
+      ),
+    ),
+    content=(
+      #|[anon <- ["COUNT","c",{"count":1}]]
+    ),
+  )
+  // The recipient sees the gift wrap first
+  inspect(
+    dump(
+      relay.handle_message(
+        "rcpt",
+        "[\"REQ\",\"s\",{\"#p\":[\"\{fake_pk}\"],\"limit\":1}]",
+      ),
+    ).map(fn(s) { head(s, 31) }),
+    content=(
+      #|[rcpt <- ["EVENT","s",{"id":"ccc, rcpt <- ["EOSE","s"]]
+    ),
+  )
+  // A stranger's deletion of the gift wrap is answered like an unknown id
+  // and leaves it in place
+  let r1 = relay.handle_message(
+    "x",
+    fake_event_json(
+      "2222222222222222222222222222222222222222222222222222222222222222",
+      stranger,
+      3000,
+      5,
+      "[[\"e\",\"\{fake_id2}\"]]",
+      "",
+    ),
+  )
+  let r2 = relay.handle_message(
+    "x",
+    fake_event_json(
+      "3333333333333333333333333333333333333333333333333333333333333333",
+      stranger,
+      3001,
+      5,
+      "[[\"e\",\"4444444444444444444444444444444444444444444444444444444444444444\"]]",
+      "",
+    ),
+  )
+  let both = dump(r1)
+  both.append(dump(r2))
+  inspect(
+    both,
+    content=(
+      #|[x <- ["OK","2222222222222222222222222222222222222222222222222222222222222222",true,""], x <- ["OK","3333333333333333333333333333333333333333333333333333333333333333",true,""]]
+    ),
+  )
+  inspect(
+    dump(
+      relay.handle_message(
+        "rcpt",
+        "[\"COUNT\",\"c\",{\"ids\":[\"\{fake_id2}\"]}]",
+      ),
+    ),
+    content=(
+      #|[rcpt <- ["COUNT","c",{"count":1}]]
+    ),
+  )
+  // The recipient may delete it
+  let r3 = relay.handle_message(
+    "x",
+    fake_event_json(
+      "5555555555555555555555555555555555555555555555555555555555555555",
+      fake_pk,
+      3002,
+      5,
+      "[[\"e\",\"\{fake_id2}\"]]",
+      "",
+    ),
+  )
+  inspect(
+    dump(r3),
+    content=(
+      #|[x <- ["OK","5555555555555555555555555555555555555555555555555555555555555555",true,""]]
+    ),
+  )
+  inspect(
+    dump(
+      relay.handle_message(
+        "rcpt",
+        "[\"COUNT\",\"c\",{\"ids\":[\"\{fake_id2}\"]}]",
+      ),
+    ),
+    content=(
+      #|[rcpt <- ["COUNT","c",{"count":0}]]
+    ),
+  )
+}
+
+///|
 test "NIP-22 created_at limit boundaries" {
   let now : UInt64 = 1752800000
   // Up to 15 minutes into the future is acceptable, beyond is not
