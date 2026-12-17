@@ -95,7 +95,14 @@ pub fn Relay::handle_message(
       [
         {
           client_id,
-          message: count_msg(query_id, self.count_visible(client_id, filters)),
+          message: count_msg(
+            query_id,
+            self.store.count_filtered(
+              filters,
+              (self.config.now)(),
+              self.viewers(client_id),
+            ),
+          ),
         },
       ]
     }
@@ -111,39 +118,21 @@ pub fn Relay::handle_message(
 }
 
 ///|
+/// Pubkeys the client has authenticated as (NIP-42).
+fn Relay::viewers(self : Relay, client_id : String) -> Array[String] {
+  match self.auth.get(client_id) {
+    None => []
+    Some(auth) => auth.pubkeys.keys().collect()
+  }
+}
+
+///|
 fn Relay::visible_to(
   self : Relay,
   client_id : String,
   ev : @event.Event,
 ) -> Bool {
-  if ev.kind != 1059 {
-    return true
-  }
-  match self.auth.get(client_id) {
-    None => false
-    Some(auth) =>
-      ev.tags.any(fn(tag) {
-        tag.length() >= 2 && tag[0] == "p" && auth.pubkeys.contains(tag[1])
-      })
-  }
-}
-
-///|
-fn Relay::count_visible(
-  self : Relay,
-  client_id : String,
-  filters : Array[@filter.Filter],
-) -> Int {
-  let seen : Map[String, Bool] = {}
-  let now = (self.config.now)()
-  for f in filters {
-    for ev in self.store.query(f) {
-      if !ev.is_expired(now) && self.visible_to(client_id, ev) {
-        seen.set(ev.id, true)
-      }
-    }
-  }
-  seen.length()
+  @storage.gift_wrap_visible(ev, self.viewers(client_id))
 }
 
 ///|
@@ -305,9 +294,10 @@ fn Relay::handle_event(
 
 ///|
 /// NIP-09: delete every event referenced by an "e" tag of a kind-5
-/// deletion event. Only events authored by the deletion's own pubkey may
-/// be deleted; a reference to another user's event is rejected, and a
-/// reference to an unknown id is skipped.
+/// deletion event. Only events authored by the deletion's own pubkey (or,
+/// for NIP-59 gift wraps, the p-tagged recipient) may be deleted; a
+/// reference to another user's event is rejected, and a reference to an
+/// unknown id or to a gift wrap addressed to somebody else is skipped.
 fn Relay::apply_deletion(
   self : Relay,
   ev : @event.Event,
@@ -348,10 +338,11 @@ fn Relay::handle_req(
   // Merge per-filter query results, deduplicated by id, newest first.
   // NIP-40: expired events stay stored but are never served.
   let now = (self.config.now)()
+  let viewers = self.viewers(client_id)
   let seen : Map[String, Bool] = {}
   let merged : Array[@event.Event] = []
   for f in filters {
-    for ev in self.store.query(f) {
+    for ev in self.store.query(f, viewers) {
       if ev.is_expired(now) {
         continue
       }
